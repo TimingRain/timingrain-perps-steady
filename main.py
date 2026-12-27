@@ -10,7 +10,11 @@ prevents duplicate orders; every order id is mf1.<commit8>.<n>.
 Strategy (MPPM gamma=10 punishes variance): tiny positions, strict stops,
 few trades per day, goal is steady small gains above the cash line.
 - perps: EMA trend on BTC/ETH/SOL perps, 5% equity notional max per
-  position, max 2 positions, -2% stop / +3% take, max 4 orders/day.
+  position built in 2.5% tranches, max 2 positions, -2% stop / +3%
+  take, 48h time rotation and dust (<0.5% equity) cleanup so the
+  >=10 fills requirement is met, max 4 orders/day. Order qty is
+  floored to the instrument's qty_increment (SOL/HYPE/ZEC 0.01,
+  NEAR 0.1, XRP 1, ETH 0.0001, BTC 0.00001).
 - predictions: buy high-probability contracts (0.85-0.97) with visible
   liquidity, 2% equity each, max 5, exit if price falls 10 points.
 """
@@ -108,18 +112,38 @@ def hyperliquid_mids():
     return {m[k]: float(v["c"][0]) for k, v in res.items() if k in m}
 
 
+# Fallback qty steps if instruments payload lacks qty_increment.
+QTY_STEP = {"BTC": "0.00001", "ETH": "0.0001", "SOL": "0.01",
+            "HYPE": "0.01", "NEAR": "0.1", "XRP": "1", "ZEC": "0.01"}
+
+
+def floor_qty(raw_qty, step):
+    step = Decimal(str(step))
+    return (Decimal(str(raw_qty)) / step).to_integral_value(rounding=ROUND_DOWN) * step
+
+
+def age_hours(p):
+    ts = p.get("opened_at") or ""
+    try:
+        opened = time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")
+        return (time.time() - time.mktime(opened) + time.timezone) / 3600
+    except (ValueError, OverflowError):
+        return 0.0
+
+
 def tick_perps(key, s):
     _, acct = api("GET", "/v1/account", key)
     _, pos = api("GET", "/v1/positions", key)
     eq = equity_of(acct.get("account", acct))
     _, inst = api("GET", "/v1/instruments?instrument_type=perp", key)
     items = inst.get("instruments") or inst.get("items") or []
-    symbols = {}
+    symbols, steps = {}, {}
     for it in items:
         sym = it.get("symbol", "")
         for coin in ("BTC", "ETH", "SOL"):
-            if sym.upper().startswith(coin):
-                symbols.setdefault(coin, sym)
+            if sym.upper().startswith(coin) and coin not in symbols:
+                symbols[coin] = sym
+                steps[coin] = it.get("qty_increment") or QTY_STEP[coin]
     mids = hyperliquid_mids()
     held = {}
     for p in (pos.get("items") or pos.get("positions") or []):
@@ -130,24 +154,35 @@ def tick_perps(key, s):
             continue
         hist = s["prices"].setdefault(coin, [])
         hist.append(px); hist[:] = hist[-48:]
+        trend_up = len(hist) >= 12 and sum(hist[-6:]) / 6 > (sum(hist[-12:]) / 12) * 1.001
         if sym in held:
-            entry = s["entries"].get(sym) or fnum(held[sym].get("avg_cost"))
-            if entry and (px <= entry * 0.98 or px >= entry * 1.03):
-                qty = held[sym].get("qty") or held[sym].get("quantity")
-                if qty and s["orders_today"] < 4:
-                    place(key, s, sym, "crypto", "sell", qty)
+            p = held[sym]
+            held_qty = fnum(p.get("qty") or p.get("quantity")) or 0
+            held_notional = held_qty * px
+            entry = s["entries"].get(sym) or fnum(p.get("avg_cost"))
+            exit_now = (
+                (entry and (px <= entry * 0.98 or px >= entry * 1.03))
+                or held_notional < eq * 0.005      # dust cleanup frees a slot
+                or age_hours(p) > 48)              # time rotation for fill pace
+            if exit_now:
+                if held_qty and s["orders_today"] < 4:
+                    place(key, s, sym, "crypto", "sell", p.get("qty") or held_qty)
                     s["entries"].pop(sym, None)
-            continue
-        if len(hist) >= 12 and s["orders_today"] < 4 and len(held) < 2:
-            ema_fast = sum(hist[-6:]) / 6
-            ema_slow = sum(hist[-12:]) / 12
-            if ema_fast > ema_slow * 1.001:  # gentle uptrend only, long-only
-                notional = eq * 0.05
-                qty = (Decimal(str(notional / px))).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+                continue
+            # Second tranche toward the 5% target while trend holds.
+            if trend_up and held_notional < eq * 0.045 and s["orders_today"] < 4:
+                qty = floor_qty((eq * 0.025) / px, steps[coin])
                 if qty > 0:
                     st, _ = place(key, s, sym, "crypto", "buy", qty)
-                    if st < 300:
-                        s["entries"][sym] = px
+                    if st < 300 and entry:
+                        s["entries"][sym] = (entry * held_qty + px * float(qty)) / (held_qty + float(qty))
+            continue
+        if trend_up and s["orders_today"] < 4 and len(held) < 2:
+            qty = floor_qty((eq * 0.025) / px, steps[coin])
+            if qty > 0:
+                st, _ = place(key, s, sym, "crypto", "buy", qty)
+                if st < 300:
+                    s["entries"][sym] = px
 
 
 # Curated watchlist: (gamma slug, predicted symbol, outcome index in
